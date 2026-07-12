@@ -1,0 +1,22 @@
+LIB MATH
+LIB STRING
+LIB JSON
+
+OUT("PI =", MATH.PI)
+OUT("SQRT(16) =", MATH.SQRT(16))
+OUT("MAX(3, 9) =", MATH.MAX(3, 9))
+OUT("UPPER =", STRING.UPPER("hello"))
+
+TAB DATA = TABLE()
+DATA.SET("NAME", "Ada")
+DATA.SET("AGE", 36)
+STR JSON_TEXT = JSON.STRINGIFY(DATA)
+OUT("json:", JSON_TEXT)
+
+TAB PARSED = JSON.PARSE(JSON_TEXT)
+OUT("parsed name:", PARSED.GET("NAME"))
+
+# FRO pulls specific members straight into scope, unqualified
+FRO MATH LIB SQRT, POW
+OUT("SQRT(81) =", SQRT(81))
+OUT("POW(2, 10) =", POW(2, 10))
