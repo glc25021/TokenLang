@@ -12,13 +12,14 @@
     "STR", "INT", "NUM", "ADD", "SUB", "MUL", "DIV", "SIN", "COS",
     "TRU", "FAL", "FOR", "IN", "OUT", "WHI", "BRE", "CON", "EXC", "FIN",
     "CLA", "FUN", "IF", "NOT", "LIB", "RET", "FRO", "LOG", "ELS", "TRY",
-    "RAD", "TAB",
+    "RAD", "TAB", "AND", "OR",
   ]);
 
   const SYMBOLS = [
     ["==", "EQEQ"], ["!=", "NEQ"], ["<=", "LTE"], [">=", "GTE"],
     ["(", "LPAREN"], [")", "RPAREN"],
     ["{", "LBRACE"], ["}", "RBRACE"],
+    ["[", "LBRACKET"], ["]", "RBRACKET"],
     [",", "COMMA"], [".", "DOT"], ["=", "EQ"],
     ["<", "LT"], [">", "GT"],
   ];
@@ -146,7 +147,7 @@
   const VAR_DECL_TYPES = new Set(["STR", "INT", "NUM", "TAB"]);
   const NON_EXPR_START = new Set([
     "RBRACE", "EOF", "IF", "ELS", "WHI", "FOR", "BRE", "CON", "RET",
-    "OUT", "FUN", "CLA", "TRY", "EXC", "FIN", "LIB", "FRO",
+    "OUT", "FUN", "CLA", "TRY", "EXC", "FIN", "LIB", "FRO", "RBRACKET",
   ]);
 
   class Parser {
@@ -217,6 +218,9 @@
       const nxt = this.peek();
       if (NON_EXPR_START.has(nxt.type)) return { kind: "Return", expr: null };
       if (VAR_DECL_TYPES.has(nxt.type) && this.peek(1).type !== "LPAREN") {
+        return { kind: "Return", expr: null };
+      }
+      if (nxt.type === "IDENT" && this.peek(1).type === "EQ") {
         return { kind: "Return", expr: null };
       }
       const expr = this.parseExpr();
@@ -318,23 +322,29 @@
 
     parseImport() {
       this.expect("LIB");
-      const name = this.expect("IDENT").value;
+      const name = this.parseLibPath();
       return { kind: "Import", name };
     }
 
     parseFromImport() {
       this.expect("FRO");
-      const libName = this.expect("IDENT").value;
+      const libName = this.parseLibPath();
       this.expect("LIB");
       const names = [this.expect("IDENT").value];
       while (this.check("COMMA")) { this.advance(); names.push(this.expect("IDENT").value); }
       return { kind: "FromImport", libName, names };
     }
 
+    parseLibPath() {
+      const parts = [this.expect("IDENT").value];
+      while (this.check("DOT")) { this.advance(); parts.push(this.expect("IDENT").value); }
+      return parts.join(".");
+    }
+
     parseExprStatement() {
       const expr = this.parseExpr();
       if (this.check("EQ")) {
-        if (expr.kind !== "Ident" && expr.kind !== "FieldAccess") {
+        if (expr.kind !== "Ident" && expr.kind !== "FieldAccess" && expr.kind !== "Index") {
           const tok = this.peek();
           throw new ParseError(`Line ${tok.line}: invalid assignment target`);
         }
@@ -345,7 +355,29 @@
       return { kind: "ExprStmt", expr };
     }
 
-    parseExpr() { return this.parseNot(); }
+    // Precedence, loosest to tightest:
+    //   OR  <  AND  <  NOT  <  comparisons  <  ADD/SUB  <  MUL/DIV  <  unary SUB  <  postfix
+    parseExpr() { return this.parseOr(); }
+
+    parseOr() {
+      let left = this.parseAnd();
+      while (this.check("OR")) {
+        this.advance();
+        const right = this.parseAnd();
+        left = { kind: "LogicalOp", op: "OR", left, right };
+      }
+      return left;
+    }
+
+    parseAnd() {
+      let left = this.parseNot();
+      while (this.check("AND")) {
+        this.advance();
+        const right = this.parseNot();
+        left = { kind: "LogicalOp", op: "AND", left, right };
+      }
+      return left;
+    }
 
     parseNot() {
       if (this.check("NOT")) {
@@ -402,6 +434,11 @@
           } else {
             expr = { kind: "FieldAccess", obj: expr, field };
           }
+        } else if (this.check("LBRACKET")) {
+          this.advance();
+          const index = this.parseExpr();
+          this.expect("RBRACKET");
+          expr = { kind: "Index", obj: expr, index };
         } else if (this.check("LPAREN") && expr.kind === "Ident") {
           const args = this.parseArgs();
           expr = { kind: "Call", callee: expr, args };
@@ -441,6 +478,16 @@
         const expr = this.parseExpr();
         this.expect("RPAREN");
         return expr;
+      }
+      if (tok.type === "LBRACKET") {
+        this.advance();
+        const elements = [];
+        if (!this.check("RBRACKET")) {
+          elements.push(this.parseExpr());
+          while (this.check("COMMA")) { this.advance(); elements.push(this.parseExpr()); }
+        }
+        this.expect("RBRACKET");
+        return { kind: "ArrayLit", elements };
       }
       throw new ParseError(`Line ${tok.line}: unexpected token ${tok.type} (${JSON.stringify(tok.value)})`);
     }
@@ -732,7 +779,15 @@
     }
 
     loadLibrary(name) {
-      if (this.builtinLibs[name]) return new Module(name, { ...this.builtinLibs[name] });
+      if (!name.includes(".") && this.builtinLibs[name]) {
+        return new Module(name, { ...this.builtinLibs[name] });
+      }
+      if (name.includes(".")) {
+        throw new TLRuntimeError(
+          `Cannot find library '${name}' -- dotted/nested library paths need a real ` +
+          `filesystem, so they only work in the Python interpreter, not this browser IDE`
+        );
+      }
       throw new TLRuntimeError(
         `Cannot find library '${name}' -- the browser IDE only ships MATH, STRING, and JSON ` +
         `(no filesystem or network access here; REQUESTS/WEBSCRAPE and custom .tl libraries ` +
@@ -785,6 +840,15 @@
           const target = node.target;
           if (target.kind === "Ident") {
             env.set(target.name, value);
+          } else if (target.kind === "Index") {
+            const obj = this.evalExpr(target.obj, env);
+            if (!(obj instanceof TLTable)) {
+              throw new TLRuntimeError(
+                `Cannot index-assign into a value of type ${typeof obj} (only TAB tables support [ ] assignment)`
+              );
+            }
+            const idx = this.evalExpr(target.index, env);
+            obj.set(idx, value);
           } else {
             const obj = this.evalExpr(target.obj, env);
             if (obj instanceof TLTable) {
@@ -865,9 +929,12 @@
           env.define(node.name, new ClassObj(node, env));
           return null;
 
-        case "Import":
-          env.define(node.name, this.loadLibrary(node.name));
+        case "Import": {
+          const module = this.loadLibrary(node.name);
+          const bindName = node.name.split(".").pop();
+          env.define(bindName, module);
           return null;
+        }
 
         case "FromImport": {
           const module = this.loadLibrary(node.libName);
@@ -925,6 +992,31 @@
           const left = this.evalExpr(node.left, env);
           const right = this.evalExpr(node.right, env);
           return this.binop(node.op, left, right);
+        }
+        case "LogicalOp": {
+          const left = this.evalExpr(node.left, env);
+          if (node.op === "AND") return !truthy(left) ? left : this.evalExpr(node.right, env);
+          if (node.op === "OR") return truthy(left) ? left : this.evalExpr(node.right, env);
+          throw new TLRuntimeError(`Unknown logical op ${node.op}`);
+        }
+        case "ArrayLit": {
+          const table = new TLTable();
+          for (const el of node.elements) table.push(this.evalExpr(el, env));
+          return table;
+        }
+        case "Index": {
+          const obj = this.evalExpr(node.obj, env);
+          const key = this.evalExpr(node.index, env);
+          if (obj instanceof TLTable) return obj.get(key);
+          if (typeof obj === "string") {
+            const idx = Math.trunc(Number(key));
+            if (Number.isNaN(idx)) throw new TLRuntimeError("string index must be an INT");
+            if (idx < 0 || idx >= obj.length) {
+              throw new TLRuntimeError(`string index ${idx} out of range (length ${obj.length})`);
+            }
+            return obj[idx];
+          }
+          throw new TLRuntimeError(`cannot index a value of type ${typeof obj} (only TAB tables and STR strings support [ ])`);
         }
         case "Call": {
           const calleeName = node.callee.name;

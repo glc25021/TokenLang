@@ -22,12 +22,14 @@ KEYWORDS = {
     "LIB": "LIB",
     "RET": "RET", "FRO": "FRO", "LOG": "LOG", "ELS": "ELS",
     "TRY": "TRY", "RAD": "RAD", "TAB": "TAB",
+    "AND": "AND", "OR": "OR",
 }
 
 SYMBOLS = [
     ("==", "EQEQ"), ("!=", "NEQ"), ("<=", "LTE"), (">=", "GTE"),
     ("(", "LPAREN"), (")", "RPAREN"),
     ("{", "LBRACE"), ("}", "RBRACE"),
+    ("[", "LBRACKET"), ("]", "RBRACKET"),
     (",", "COMMA"), (".", "DOT"), ("=", "EQ"),
     ("<", "LT"), (">", "GT"),
 ]

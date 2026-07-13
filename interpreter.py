@@ -3,12 +3,13 @@ import math
 import os
 import re
 import urllib.request
+from html.parser import HTMLParser
 
 from ast_nodes import (
     VarDecl, Assign, If, While, For, Break, Continue, Print,
     FuncDef, ClassDef, TryStmt, ExprStmt, Import, FromImport, Return,
-    IntLit, NumLit, StringLit, BoolLit, Ident, UnaryOp, BinOp, Call,
-    FieldAccess, MethodCall,
+    IntLit, NumLit, StringLit, BoolLit, Ident, UnaryOp, BinOp, LogicalOp,
+    Call, FieldAccess, MethodCall, ArrayLit, Index,
 )
 
 
@@ -390,33 +391,115 @@ def _lib_http_post(url, data="", headers=None):
         raise TokenLangRuntimeError(f"HTTP POST failed: {e}")
 
 
-# -- WEBSCRAPE library helpers (best-effort, regex-based, stdlib only) --
+# -- WEBSCRAPE library helpers (real HTML parsing via stdlib html.parser,
+# not regex -- handles malformed/nested markup correctly) --
+class _TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data):
+        if self._skip_depth == 0:
+            self.parts.append(data)
+
+
 def _lib_scrape_text(html):
-    text = re.sub(r"<script.*?</script>", " ", html, flags=re.S | re.I)
-    text = re.sub(r"<style.*?</style>", " ", text, flags=re.S | re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    p = _TextExtractor()
+    p.feed(html)
+    return re.sub(r"\s+", " ", " ".join(p.parts)).strip()
+
+
+class _LinkExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            for key, value in attrs:
+                if key == "href" and value:
+                    self.links.append(value)
 
 
 def _lib_scrape_links(html):
+    p = _LinkExtractor()
+    p.feed(html)
     t = TLTable()
-    for link in re.findall(r'href=["\']([^"\']+)["\']', html, flags=re.I):
+    for link in p.links:
         t.push(link)
     return t
 
 
+class _TagExtractor(HTMLParser):
+    """Collects the text content of every <tagname> element -- including
+    each nested occurrence individually (e.g. <div><div>x</div></div>
+    yields one result for the inner div and one for the outer, each with
+    its own correct text), using a stack of open matching tags."""
+
+    def __init__(self, tagname):
+        super().__init__(convert_charrefs=True)
+        self.tagname = tagname.lower()
+        self.stack = []
+        self.results = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == self.tagname:
+            self.stack.append([])
+
+    def handle_endtag(self, tag):
+        if tag == self.tagname and self.stack:
+            buf = self.stack.pop()
+            text = re.sub(r"\s+", " ", "".join(buf)).strip()
+            self.results.append(text)
+            if self.stack:
+                self.stack[-1].append(text + " ")
+
+    def handle_data(self, data):
+        if self.stack:
+            self.stack[-1].append(data)
+
+
 def _lib_scrape_tag(html, tagname):
+    p = _TagExtractor(tagname)
+    p.feed(html)
     t = TLTable()
-    pattern = re.compile(rf"<{re.escape(tagname)}[^>]*>(.*?)</{re.escape(tagname)}>", re.S | re.I)
-    for match in pattern.findall(html):
-        cleaned = re.sub(r"<[^>]+>", " ", match)
-        t.push(re.sub(r"\s+", " ", cleaned).strip())
+    for text in p.results:
+        t.push(text)
     return t
 
 
+class _TitleExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.in_title = False
+        self.title = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title and not self.title:
+            self.title += data
+
+
 def _lib_scrape_title(html):
-    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
-    return m.group(1).strip() if m else ""
+    p = _TitleExtractor()
+    p.feed(html)
+    return p.title.strip()
 
 
 # Built-in libraries reachable via `LIB MATH`, `LIB STRING`, etc.
@@ -503,6 +586,15 @@ class Interpreter:
             target = node.target
             if isinstance(target, Ident):
                 env.set(target.name, value)
+            elif isinstance(target, Index):
+                obj = self.eval_expr(target.obj, env)
+                if not isinstance(obj, TLTable):
+                    raise TokenLangRuntimeError(
+                        f"Cannot index-assign into a value of type "
+                        f"{type(obj).__name__} (only TAB tables support [ ] assignment)"
+                    )
+                idx = self.eval_expr(target.index, env)
+                obj.set(idx, value)
             else:  # FieldAccess
                 obj = self.eval_expr(target.obj, env)
                 if isinstance(obj, TLTable):
@@ -579,7 +671,9 @@ class Interpreter:
             return None
 
         if isinstance(node, Import):
-            env.define(node.name, self._load_library(node.name))
+            module = self._load_library(node.name)
+            bind_name = node.name.split(".")[-1]
+            env.define(bind_name, module)
             return None
 
         if isinstance(node, FromImport):
@@ -607,23 +701,28 @@ class Interpreter:
         raise TokenLangRuntimeError(f"Unknown statement node: {node}")
 
     def _load_library(self, name):
-        if name in BUILTIN_LIBS:
+        parts = name.split(".")
+        if len(parts) == 1 and name in BUILTIN_LIBS:
             return Module(name, dict(BUILTIN_LIBS[name]))
 
         # Identifiers must be ALL CAPS, but files on disk are conventionally
-        # lowercase -- try the exact name first, then a lowercase filename.
-        candidates = [f"{name}.tl", f"{name.lower()}.tl"]
+        # lowercase -- try the exact-case nested path first, then an
+        # all-lowercase version. `LIB UTILS.MATHY` looks for UTILS/MATHY.tl.
+        *dir_parts, file_part = parts
+        candidates = [
+            os.path.join(self.script_dir, *dir_parts, f"{file_part}.tl"),
+            os.path.join(self.script_dir, *(p.lower() for p in dir_parts), f"{file_part.lower()}.tl"),
+        ]
         file_path = None
         for candidate in candidates:
-            candidate_path = os.path.join(self.script_dir, candidate)
-            if os.path.isfile(candidate_path):
-                file_path = candidate_path
+            if os.path.isfile(candidate):
+                file_path = candidate
                 break
 
         if file_path is None:
             raise TokenLangRuntimeError(
                 f"Cannot find library '{name}' (no built-in library and no "
-                f"file at {' or '.join(os.path.join(self.script_dir, c) for c in candidates)})"
+                f"file at {' or '.join(candidates)})"
             )
         abs_path = os.path.abspath(file_path)
         if abs_path in self.module_cache:
@@ -709,6 +808,45 @@ class Interpreter:
             left = self.eval_expr(node.left, env)
             right = self.eval_expr(node.right, env)
             return self._binop(node.op, left, right)
+
+        if isinstance(node, LogicalOp):
+            left = self.eval_expr(node.left, env)
+            if node.op == "AND":
+                if not truthy(left):
+                    return left
+                return self.eval_expr(node.right, env)
+            if node.op == "OR":
+                if truthy(left):
+                    return left
+                return self.eval_expr(node.right, env)
+            raise TokenLangRuntimeError(f"Unknown logical op {node.op}")
+
+        if isinstance(node, ArrayLit):
+            table = TLTable()
+            for element in node.elements:
+                table.push(self.eval_expr(element, env))
+            return table
+
+        if isinstance(node, Index):
+            obj = self.eval_expr(node.obj, env)
+            key = self.eval_expr(node.index, env)
+            if isinstance(obj, TLTable):
+                return obj.get(key)
+            if isinstance(obj, str):
+                try:
+                    idx = int(key)
+                except (TypeError, ValueError):
+                    raise TokenLangRuntimeError("string index must be an INT")
+                try:
+                    return obj[idx]
+                except IndexError:
+                    raise TokenLangRuntimeError(
+                        f"string index {idx} out of range (length {len(obj)})"
+                    )
+            raise TokenLangRuntimeError(
+                f"cannot index a value of type {type(obj).__name__} "
+                f"(only TAB tables and STR strings support [ ])"
+            )
 
         if isinstance(node, Call):
             callee_name = node.callee.name

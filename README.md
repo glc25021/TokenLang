@@ -20,9 +20,11 @@ python3 main.py                     # start a REPL
 No dependencies beyond the Python standard library.
 
 Or open `ide.html` in a browser for an in-browser IDE — no install, no
-server. Write or paste code, or load a `.tl` file with the **UPLOAD .TL**
-button or by dragging a file onto the editor; **SAVE .TL** downloads
-whatever's in the editor. `Ctrl/Cmd+Enter` also runs the deck. See
+server. It has live syntax highlighting (powered by TokenLang's own
+tokenizer), a resizable editor/console split, click-to-jump error
+locations, and a collapsible language reference. Load a `.tl` file with
+**Upload** or by dragging it onto the editor; **Save** downloads
+whatever's in the editor. `Ctrl/Cmd+Enter` also runs the program. See
 [Libraries](#libraries-lib-and-fro--lib) below for what the browser
 engine does and doesn't support.
 
@@ -61,9 +63,12 @@ engine does and doesn't support.
 | Try | `TRY` | start of a try/except/finally statement |
 | Radians | `RAD` | `RAD(x)` degrees-to-radians builtin |
 | Table | `TAB` | array/dict-hybrid type declaration |
+| And | `AND` | logical AND (short-circuit) |
+| Or | `OR` | logical OR (short-circuit) |
 
-Comparisons (`==`, `!=`, `<`, `>`, `<=`, `>=`) and assignment (`=`) use plain
-symbols, since neither token file defined word-codes for them.
+Comparisons (`==`, `!=`, `<`, `>`, `<=`, `>=`), assignment (`=`), and
+array/index brackets (`[` `]`) use plain symbols, since no token file
+defined word-codes for them.
 
 ## Syntax by example
 
@@ -76,11 +81,25 @@ OUT("X =", X, "NAME =", NAME)
 OUT(X ADD 2 MUL 3)   # ADD/SUB bind looser than MUL/DIV, like + and *
 ```
 
-### Booleans and NOT
+### Booleans, NOT, AND, OR
+`AND`/`OR` short-circuit and return the deciding value (like Python/JS),
+rather than forcing a strict `TRU`/`FAL`. Precedence, loosest to
+tightest: `OR` < `AND` < `NOT` < comparisons < `ADD`/`SUB` < `MUL`/`DIV`.
 ```
 IF (NOT (X > 10)) {
     OUT("X is small")
 }
+
+IF (X > 0 AND Y == 0) {
+    OUT("both conditions hold")
+}
+
+IF (X > 100 OR Y == 0) {
+    OUT("at least one holds")
+}
+
+OUT(X AND Y)   # X if X is falsy, else Y
+OUT(X OR Y)    # X if X is truthy, else Y
 ```
 
 ### If / else / else-if (`ELS`)
@@ -174,14 +193,18 @@ TRY {
 
 ### Tables (`TAB`)
 `TAB` is TokenLang's one collection type — an array/dict hybrid (Lua-table
-style). Build one with the `TABLE()` builtin, then use dot-methods:
+style). Build one with the `TABLE()` builtin or an array literal, then
+use dot-methods or `[ ]` indexing:
 ```
-TAB NUMS = TABLE()
-NUMS.PUSH(10)
-NUMS.PUSH(20)
+TAB NUMS = [10, 20, 30]        # array literal -- sugar for PUSH(10); PUSH(20); ...
+OUT(NUMS[0])                    # sugar for NUMS.GET(0)
+NUMS[1] = 99                    # sugar for NUMS.SET(1, 99)
 FOR N IN NUMS {
     OUT(N)
 }
+
+TAB GRID = [[1, 2], [3, 4]]     # nested tables -- indexing chains
+OUT(GRID[1][0])                 # 3
 
 TAB PERSON = TABLE()
 PERSON.SET("NAME", "Ada")
@@ -190,8 +213,11 @@ PERSON.DEL("NAME")
 FOR K IN PERSON.KEYS() { OUT(K) }
 ```
 Table methods: `SET(key, value)`, `GET(key)`, `HAS(key)`, `DEL(key)`,
-`PUSH(value)` (auto-indexes), `KEYS()`, `VALUES()`, `LEN()`. `FOR X IN t`
-iterates over values; the global `LEN(t)` builtin also works on tables.
+`PUSH(value)` (auto-indexes), `KEYS()`, `VALUES()`, `LEN()`. `T[K]` /
+`T[K] = V` are sugar for `GET`/`SET` and chain naturally for nested
+tables. `FOR X IN T` iterates over values; the global `LEN(T)` builtin
+also works on tables. Strings support read-only indexing too:
+`"HELLO"[0]` is `"H"`.
 
 ### Libraries (`LIB` and `FRO ... LIB`)
 `LIB NAME` binds `NAME` to a module namespace, accessed with dot syntax
@@ -233,10 +259,12 @@ LIB REQUESTS
 STR BODY = REQUESTS.GET("https://example.com")
 ```
 
-**`WEBSCRAPE`** — best-effort, regex-based HTML helpers (stdlib only, no
-real HTML parser): `TEXT(html)` strips tags to plain text, `LINKS(html)`
-returns a `TAB` of every `href`, `TAG(html, tagname)` returns a `TAB` of
-each matching element's inner text, `TITLE(html)` grabs the `<title>`.
+**`WEBSCRAPE`** — HTML helpers built on Python's stdlib `html.parser`
+(not regex), so nesting and malformed markup are handled correctly:
+`TEXT(html)` strips tags to plain text, `LINKS(html)` returns a `TAB` of
+every `href`, `TAG(html, tagname)` returns a `TAB` with one entry per
+matching element (including nested occurrences of the same tag, each
+with its own correct text), `TITLE(html)` grabs the `<title>`.
 ```
 LIB REQUESTS
 LIB WEBSCRAPE
@@ -266,6 +294,12 @@ OUT(C.AREA())
 A library file is only executed once even if you `LIB` it from multiple
 places — later imports reuse the cached module.
 
+Library names can be dotted to reach nested folders: `LIB UTILS.MATHY`
+looks for `utils/mathy.tl` next to the importing script and binds the
+result to `MATHY` (the last segment). `FRO UTILS.MATHY LIB DOUBLE` works
+the same way. The browser IDE has no filesystem, so this only works with
+the real Python interpreter, same as custom file-based libraries.
+
 ### Casts and other builtins
 `STR(x)`, `INT(x)`, `NUM(x)` cast; `SIN(x)`/`COS(x)` do trig (radians);
 `LOG(x, base=E)` and `RAD(degrees)` are also always available (no `LIB`
@@ -280,19 +314,31 @@ parser.py       recursive-descent parser
 interpreter.py  tree-walking evaluator
 main.py         CLI: run a file or start a REPL
 examples/       sample .tl programs
-ide.html        browser-based IDE (editor, upload/save .tl files, run button)
+ide.html        browser-based IDE (syntax highlighting, resizable panes,
+                error-line jump, upload/save .tl files, run button)
 ```
 
 ## Language fixes
-A few real bugs were found and fixed in both engines (Python and the
-browser IDE's JS port):
+Real bugs and gaps were found and fixed in both engines (Python and the
+browser IDE's JS port stay in sync):
 - **`NOT` precedence.** `NOT X == Y` now means `NOT (X == Y)`, matching
-  `not` in most languages. It used to bind tighter than comparisons and
-  silently parse as `(NOT X) == Y`.
-- **`RET` followed by a type-decl statement.** `RET` on its own line
-  right before a `STR`/`INT`/`NUM`/`TAB` declaration no longer crashes
-  the parser — it's correctly read as a bare `RET` followed by a new
-  statement.
+  `not` in most languages, instead of silently parsing as `(NOT X) == Y`.
+- **No `AND`/`OR`.** Added, with short-circuit evaluation and Python/JS-style
+  value-returning semantics (`X AND Y` returns `X` if falsy, else `Y`).
+- **No arrays or indexing.** Added array literals (`[1, 2, 3]`) and `[ ]`
+  indexing/assignment on `TAB`, which chains naturally for nested tables
+  (`GRID[1][0]`) — this also covers the old "no nested indexing shorthand"
+  gap. Strings support read-only `[ ]` indexing too.
+- **`LIB`/`FRO` couldn't reach nested folders.** Dotted paths now work:
+  `LIB UTILS.MATHY` resolves to `utils/mathy.tl` and binds `MATHY`.
+- **`WEBSCRAPE` was regex-based.** Rewritten on Python's stdlib
+  `html.parser`, so nested/malformed tags are handled correctly instead
+  of via best-effort pattern matching.
+- **`RET` ambiguity.** Several concrete crash/misparse cases are fixed:
+  `RET` right before a `STR`/`INT`/`NUM`/`TAB` declaration, and `RET`
+  right before an assignment (`X = ...`), are both now correctly read as
+  a bare `RET` followed by a new statement rather than crashing or
+  swallowing the next line.
 - **`ADD` with a string.** `"count: " ADD 5` now auto-stringifies instead
   of throwing a type error — matches how `OUT` already displays values.
 - **Unary negation on a non-number** (e.g. `SUB "hi"`) now raises a clean
@@ -300,24 +346,22 @@ browser IDE's JS port):
 - **`FOR X IN <non-iterable>`** now raises a clean error instead of an
   unhandled crash.
 - **Dot access/assignment on a `TAB`** (`T.X` instead of `T.GET("X")`)
-  now gives a helpful error pointing at the right method, instead of a
-  generic "not an object" message.
+  now gives a helpful error pointing at the right method.
 
 One known sharp edge remains, inherent to a language with no statement
-terminators: a bare `RET` immediately followed on the next line by
-something that *could* be a value (like a variable name) is read as
-`RET <that thing>`, not as two separate statements. Give `RET` an
-explicit value, or make it the last statement in its block, to avoid
-this ambiguity.
+terminators: a bare `RET` followed on the next line by something that
+could *still* ambiguously continue as a return value (most commonly a
+lone variable reference used as a standalone statement) is read as
+`RET <that thing>`. Give `RET` an explicit value, or make it the last
+statement in its block, to sidestep this.
 
 ## Known limitations
-- `TAB` is the only collection type — no separate list/array literal
-  syntax or `[]` indexing; everything goes through `SET`/`GET`/`PUSH`.
-- No `&&` / `||` (only `NOT` for boolean logic).
-- No nested field/table indexing shorthand — dot-methods only.
-- `LIB NAME` / `FRO NAME LIB ...` only take a bare identifier, resolved
-  to a built-in library or a `NAME.tl` (or `name.tl`) file next to the
-  importing script — no nested paths.
+- `TAB` is TokenLang's only collection type — no separate dictionary
+  literal syntax (use `TABLE()` + `SET`, or an array literal for
+  list-style tables).
+- `LIB`/`FRO` dotted paths and custom file-based libraries need a real
+  filesystem, so they only work with the Python interpreter, not the
+  browser IDE.
 - `REQUESTS`/`WEBSCRAPE` need real outbound network access from wherever
-  the script is run; `WEBSCRAPE` is regex-based and best-effort, not a
-  real HTML parser.
+  the script runs, and are Python-only (no CORS-free way to do this from
+  a browser tab).

@@ -1,8 +1,8 @@
 from ast_nodes import (
     Program, VarDecl, Assign, If, While, For, Break, Continue, Print,
     FuncDef, ClassDef, TryStmt, ExprStmt, Import, FromImport, Return,
-    IntLit, NumLit, StringLit, BoolLit, Ident, UnaryOp, BinOp, Call,
-    FieldAccess, MethodCall,
+    IntLit, NumLit, StringLit, BoolLit, Ident, UnaryOp, BinOp, LogicalOp,
+    Call, FieldAccess, MethodCall, ArrayLit, Index,
 )
 
 
@@ -17,7 +17,7 @@ VAR_DECL_TYPES = ("STR", "INT", "NUM", "TAB")
 # (no value) apart from `RET <expr>`.
 NON_EXPR_START = {
     "RBRACE", "EOF", "IF", "ELS", "WHI", "FOR", "BRE", "CON", "RET",
-    "OUT", "FUN", "CLA", "TRY", "EXC", "FIN", "LIB", "FRO",
+    "OUT", "FUN", "CLA", "TRY", "EXC", "FIN", "LIB", "FRO", "RBRACKET",
 }
 
 
@@ -115,6 +115,11 @@ class Parser:
         # like `STR X = ...`), so this RET has no value.
         if nxt.type in VAR_DECL_TYPES and self.peek(1).type != "LPAREN":
             return Return(None)
+        # A bare identifier immediately followed by `=` can only be the
+        # start of an assignment statement (`X = ...`), never a return
+        # value on its own -- so this RET has no value either.
+        if nxt.type == "IDENT" and self.peek(1).type == "EQ":
+            return Return(None)
         expr = self.parse_expr()
         return Return(expr)
 
@@ -208,12 +213,12 @@ class Parser:
 
     def parse_import(self):
         self.expect("LIB")
-        name = self.expect("IDENT").value
+        name = self._parse_lib_path()
         return Import(name)
 
     def parse_from_import(self):
         self.expect("FRO")
-        lib_name = self.expect("IDENT").value
+        lib_name = self._parse_lib_path()
         self.expect("LIB")
         names = [self.expect("IDENT").value]
         while self.check("COMMA"):
@@ -221,10 +226,19 @@ class Parser:
             names.append(self.expect("IDENT").value)
         return FromImport(lib_name, names)
 
+    def _parse_lib_path(self):
+        # `LIB UTILS` -> "UTILS"; `LIB UTILS.MATHY` -> "UTILS.MATHY"
+        # (dotted paths resolve to nested files, e.g. UTILS/MATHY.tl)
+        parts = [self.expect("IDENT").value]
+        while self.check("DOT"):
+            self.advance()
+            parts.append(self.expect("IDENT").value)
+        return ".".join(parts)
+
     def parse_expr_statement(self):
         expr = self.parse_expr()
         if self.check("EQ"):
-            if not isinstance(expr, (Ident, FieldAccess)):
+            if not isinstance(expr, (Ident, FieldAccess, Index)):
                 tok = self.peek()
                 raise ParseError(f"Line {tok.line}: invalid assignment target")
             self.advance()
@@ -233,11 +247,29 @@ class Parser:
         return ExprStmt(expr)
 
     # -- expressions (precedence climbing) --
+    # Precedence, loosest to tightest:
+    #   OR  <  AND  <  NOT  <  comparisons  <  ADD/SUB  <  MUL/DIV  <  unary SUB  <  postfix
     # NOT binds looser than comparisons (so `NOT X == Y` means `NOT (X == Y)`,
-    # matching Python's `not` and most other languages) but SUB as unary
-    # negation stays tight, binding to a single atom (`SUB 2 MUL 3` == -6).
+    # matching Python's `not`) but SUB as unary negation stays tight,
+    # binding to a single atom (`SUB 2 MUL 3` == -6).
     def parse_expr(self):
-        return self.parse_not()
+        return self.parse_or()
+
+    def parse_or(self):
+        left = self.parse_and()
+        while self.check("OR"):
+            self.advance()
+            right = self.parse_and()
+            left = LogicalOp("OR", left, right)
+        return left
+
+    def parse_and(self):
+        left = self.parse_not()
+        while self.check("AND"):
+            self.advance()
+            right = self.parse_not()
+            left = LogicalOp("AND", left, right)
+        return left
 
     def parse_not(self):
         if self.check("NOT"):
@@ -286,6 +318,11 @@ class Parser:
                     expr = MethodCall(expr, field, args)
                 else:
                     expr = FieldAccess(expr, field)
+            elif self.check("LBRACKET"):
+                self.advance()
+                index_expr = self.parse_expr()
+                self.expect("RBRACKET")
+                expr = Index(expr, index_expr)
             elif self.check("LPAREN") and isinstance(expr, Ident):
                 args = self.parse_args()
                 expr = Call(expr, args)
@@ -335,6 +372,16 @@ class Parser:
             expr = self.parse_expr()
             self.expect("RPAREN")
             return expr
+        if tok.type == "LBRACKET":
+            self.advance()
+            elements = []
+            if not self.check("RBRACKET"):
+                elements.append(self.parse_expr())
+                while self.check("COMMA"):
+                    self.advance()
+                    elements.append(self.parse_expr())
+            self.expect("RBRACKET")
+            return ArrayLit(elements)
 
         raise ParseError(f"Line {tok.line}: unexpected token {tok.type} ({tok.value!r})")
 
